@@ -66,6 +66,19 @@ class SubScore(Base):
     score = Column(Integer, nullable=False)
 
 
+class GiftQuestion(Base):
+    """题面印错后的送分清单（全局唯一）：清单内小题对所有答卷统一计满分。
+
+    整份替换式维护，空表即未送分。独立成表以便服务重启后继续生效。
+    """
+
+    __tablename__ = "gift_question"
+
+    question_id = Column(String(50), ForeignKey("question.question_id"), primary_key=True)
+    position = Column(Integer, nullable=False)  # 清单提交顺序
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
 class Arbitration(Base):
     """第三位老师对某小题的裁定分。每卷每题至多一条，收到后不可更改。"""
 

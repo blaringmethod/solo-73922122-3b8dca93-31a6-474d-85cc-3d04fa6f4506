@@ -27,11 +27,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="双评复核 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "两位老师背对背评同一匿名卷：先记总分也能查分歧。"
         "逐小题按所有合法补法判断分差——必超阈值的交第三位老师裁定，"
         "必不超过的免复核，其余提示补分；细分和所需裁定齐全后出总分。"
+        "题面印错时可通过送分清单让涉事小题统一计满分，清单整份替换并持久化。"
     ),
     lifespan=lifespan,
 )
@@ -94,16 +95,27 @@ def get_arbitrations(db: Session, paper_id: str) -> dict[str, models.Arbitration
     return {row.question_id: row for row in rows}
 
 
+def gift_rows(db: Session) -> list[models.GiftQuestion]:
+    """当前生效的送分清单（全局唯一，按提交顺序）。"""
+    return db.query(models.GiftQuestion).order_by(models.GiftQuestion.position).all()
+
+
 def resolve_current(
     db: Session, paper_id: str
 ) -> tuple[list[models.Report], dict, list[models.Question], int]:
-    """汇总当前复核状态；要求配置已设且两位老师均已初报。"""
+    """汇总当前复核状态；要求配置已设且两位老师均已初报。
+
+    本次复核只读取一次送分清单并整份采用；送分不改变初报/补分的合法性，
+    也不影响其他小题按原总分和实际小题分推算。
+    """
     threshold, questions = require_config(db)
     reports = get_reports(db, paper_id)
     if len(reports) < 2:
         raise HTTPException(status.HTTP_409_CONFLICT, "两位老师尚未全部初报，无法复核")
     filled = get_filled(db, paper_id)
     arbitrations = get_arbitrations(db, paper_id)
+    gifted_rows = gift_rows(db)
+    gifted = {row.question_id for row in gifted_rows}
     report_a, report_b = reports[0], reports[1]
     result = logic.resolve_paper(
         questions=[logic.QuestionSpec(q.question_id, q.max_score) for q in questions],
@@ -113,8 +125,16 @@ def resolve_current(
         filled_b=filled["B"],
         total_b=report_b.total,
         arbitrations={qid: arb.score for qid, arb in arbitrations.items()},
+        gifted=gifted,
     )
-    return reports, {"filled": filled, "arbitrations": arbitrations, "result": result}, questions, threshold
+    state = {
+        "filled": filled,
+        "arbitrations": arbitrations,
+        "gifted": gifted,
+        "gifted_rows": gifted_rows,
+        "result": result,
+    }
+    return reports, state, questions, threshold
 
 
 # ---------------------------------------------------------------- 根与配置
@@ -134,6 +154,7 @@ def put_config(body: schemas.ConfigIn, db: Session = Depends(get_db)):
         )
     if db.query(models.Paper).count() > 0:
         raise HTTPException(status.HTTP_409_CONFLICT, "已有答卷数据，禁止修改考试配置")
+    db.query(models.GiftQuestion).delete()  # 旧题号可能失效，随配置一并清空
     db.query(models.Question).delete()
     cfg = db.get(models.ExamConfig, 1)
     if cfg is None:
@@ -256,6 +277,46 @@ def submit_supplement(
     }
 
 
+# ---------------------------------------------------------------- 送分清单
+
+def gift_payload(rows: list[models.GiftQuestion]) -> dict:
+    return {
+        "question_ids": [row.question_id for row in rows],
+        "count": len(rows),
+    }
+
+
+@app.put(
+    "/gift-list",
+    summary="设置送分清单（整份替换，空清单取消送分；未知题号则保留原清单）",
+)
+def put_gift_list(body: schemas.GiftListIn, db: Session = Depends(get_db)):
+    _, questions = require_config(db)
+    known = {q.question_id for q in questions}
+    unknown = [qid for qid in body.question_ids if qid not in known]
+    if unknown:
+        raise HTTPException(
+            422,
+            f"送分清单含未知小题号 {unknown}，整份退回，原清单保持不变",
+        )
+    # 先整体校验再一次性替换，避免部分写入。
+    db.query(models.GiftQuestion).delete()
+    for position, qid in enumerate(body.question_ids):
+        db.add(models.GiftQuestion(question_id=qid, position=position))
+    db.commit()
+    return gift_payload(gift_rows(db))
+
+
+@app.get("/gift-list", summary="查看当前生效的送分清单")
+def get_gift_list(db: Session = Depends(get_db)):
+    require_config(db)
+    rows = gift_rows(db)
+    return {
+        **gift_payload(rows),
+        "effective_after_restart": True,  # 落库持久化，重启后继续生效
+    }
+
+
 # ---------------------------------------------------------------- 复核与裁定
 
 @app.get("/papers/{paper_id}/review", summary="复核状态：逐小题分类（裁定/免复核/提示补分）")
@@ -270,6 +331,7 @@ def review_paper(db: Session = Depends(get_db), paper_id: str = PaperIdPath):
         logic.NEEDS_ARBITRATION: "所有合法补法下分差必超阈值，需第三位老师裁定",
         logic.EXEMPT: "所有合法补法下分差必不超阈值，免复核",
         logic.UNDETERMINED: "分差取决于未填小题，提示补分",
+        logic.GIFTED: "题面印错，按送分清单统一计满分，无需补分或裁定",
     }
     items = []
     pending = []
@@ -290,7 +352,19 @@ def review_paper(db: Session = Depends(get_db), paper_id: str = PaperIdPath):
             "min_possible_diff": item["min_diff"],
             "max_possible_diff": item["max_diff"],
         }
-        if arb is not None:
+        if item["status"] == logic.GIFTED:
+            entry["status"] = logic.GIFTED
+            entry["action"] = action_by_status[logic.GIFTED]
+            entry["source"] = logic.SOURCE_GIFT
+            entry["final_score"] = item["max_score"]
+            entry["arbitration"] = None
+            if arb is not None:
+                # 送分期间不采用裁定，但已收裁定仍保留，撤下送分后照用。
+                entry["arbitration_on_hold"] = {
+                    "teacher_id": arb.teacher_id,
+                    "score": arb.score,
+                }
+        elif arb is not None:
             entry["status"] = "arbitrated"
             entry["action"] = "已收裁定，补分后照用"
             entry["arbitration"] = {"teacher_id": arb.teacher_id, "score": arb.score}
@@ -312,6 +386,7 @@ def review_paper(db: Session = Depends(get_db), paper_id: str = PaperIdPath):
     return {
         "paper_id": paper_id,
         "threshold": threshold,
+        "gift_list": [row.question_id for row in state["gifted_rows"]],
         "reports": {
             r.slot: {
                 "teacher_id": r.teacher_id,
@@ -351,6 +426,11 @@ def submit_arbitration(
         )
     get_paper_or_404(db, paper_id)
     reports, state, _, _ = resolve_current(db, paper_id)
+    if body.question_id in state["gifted"]:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"小题 {body.question_id} 当前在送分清单中，无需裁定，请求退回",
+        )
     graders = {r.teacher_id for r in reports}
     if body.teacher_id in graders:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "裁定须由第三位老师（非两位评卷老师）提交")
@@ -401,19 +481,23 @@ def final_score(db: Session = Depends(get_db), paper_id: str = PaperIdPath):
     for item in result["questions"]:
         entry = {
             "question_id": item["question_id"],
-            "source": item["source"],  # arbitration=超差项用裁定分, average=双评均分
+            "source": item["source"],  # gift=送分计满分, arbitration=裁定分, average=双评均分
             "score": logic.to_number(item["final_score"]),
         }
-        if item["source"] == "average":
+        if item["source"] == logic.SOURCE_AVERAGE:
             entry["teacher_a"] = item["interval_a"][0]
             entry["teacher_b"] = item["interval_b"][0]
             entry["diff"] = abs(item["interval_a"][0] - item["interval_b"][0])
+        elif item["source"] == logic.SOURCE_GIFT:
+            entry["max_score"] = item["max_score"]
+            entry["gift_list_member"] = True
         else:
             entry["arbitration"] = item["arbitration"]
         breakdown.append(entry)
     return {
         "paper_id": paper_id,
         "threshold": threshold,
+        "gift_list": [row.question_id for row in state["gifted_rows"]],
         "total": logic.to_number(result["total"]),
         "max_total": sum(q.max_score for q in questions),
         "breakdown": breakdown,
@@ -429,6 +513,7 @@ def get_paper(db: Session = Depends(get_db), paper_id: str = PaperIdPath):
     return {
         "paper_id": paper.paper_id,
         "created_at": paper.created_at.isoformat(),
+        "gift_list": [row.question_id for row in gift_rows(db)],
         "reports": [
             {
                 "slot": r.slot,

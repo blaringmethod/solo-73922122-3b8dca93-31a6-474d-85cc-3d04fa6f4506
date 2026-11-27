@@ -20,6 +20,12 @@ from fractions import Fraction
 NEEDS_ARBITRATION = "needs_arbitration"  # 必超阈值 -> 需裁定
 EXEMPT = "exempt"                        # 必不超阈值 -> 免复核
 UNDETERMINED = "undetermined"            # 取决于未填项 -> 提示补分
+GIFTED = "gifted"                        # 题面印错统一送满分 -> 无需补分/裁定
+
+# 出分来源
+SOURCE_ARBITRATION = "arbitration"
+SOURCE_AVERAGE = "average"
+SOURCE_GIFT = "gift"
 
 
 @dataclass(frozen=True)
@@ -85,8 +91,12 @@ def resolve_paper(
     filled_b: dict[str, int],
     total_b: int,
     arbitrations: dict[str, int],
+    gifted: set[str] | None = None,
 ) -> dict:
     """汇总整卷复核结果。
+
+    gifted 为本次复核/出分采用的送分清单（题面印错统一计满分）。
+    清单内小题直接计满分，不要求补分或裁定；其余小题仍按实际小题分推算。
 
     返回 {
       "ready": bool,            # 细分和所需裁定是否齐全
@@ -95,13 +105,16 @@ def resolve_paper(
           question_id, max_score, interval_a, interval_b,
           min_diff, max_diff, status, arbitration(或 None),
           resolved, needed(None/"supplement"/"arbitration"),
-          final_score(Fraction 或 None), source(None/"average"/"arbitration"),
+          final_score(Fraction 或 None),
+          source(None/"average"/"arbitration"/"gift"),
       }],
     }
 
-    出分规则：已收裁定的一律用裁定分（补分后照用）；否则双方取值都已确定
-    且分差 <= 阈值时取双评均分；其余视为未齐全（需补分或需裁定）。
+    出分规则：送分题按满分计；已收裁定的一律用裁定分（补分后照用）；
+    否则双方取值都已确定且分差 <= 阈值时取双评均分；
+    其余视为未齐全（需补分或需裁定）。
     """
+    gifted = gifted or set()
     iv_a = teacher_intervals(questions, total_a, filled_a)
     iv_b = teacher_intervals(questions, total_b, filled_b)
     items = []
@@ -116,8 +129,11 @@ def resolve_paper(
         needed = None
         final_score = None
         source = None
-        if arb is not None:
-            resolved, final_score, source = True, Fraction(arb), "arbitration"
+        if qid in gifted:
+            resolved, final_score, source = True, Fraction(q.max_score), SOURCE_GIFT
+            status = GIFTED
+        elif arb is not None:
+            resolved, final_score, source = True, Fraction(arb), SOURCE_ARBITRATION
         elif determined:
             diff = abs(iv_a[qid][0] - iv_b[qid][0])
             if diff > threshold:
@@ -125,7 +141,7 @@ def resolve_paper(
             else:
                 resolved = True
                 final_score = Fraction(iv_a[qid][0] + iv_b[qid][0], 2)
-                source = "average"
+                source = SOURCE_AVERAGE
         else:
             needed = "supplement"
         if not resolved:

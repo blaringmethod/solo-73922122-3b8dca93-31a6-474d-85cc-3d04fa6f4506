@@ -62,3 +62,19 @@ class ArbitrationIn(BaseModel):
     teacher_id: TeacherId
     question_id: QuestionId
     score: NonNegScore
+
+
+class GiftListIn(BaseModel):
+    """题面印错后的送分清单：整份替换，空清单表示取消送分。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    question_ids: Annotated[list[QuestionId], Field(max_length=1000)]
+
+    @field_validator("question_ids")
+    @classmethod
+    def unique_question_ids(cls, value: list[str]) -> list[str]:
+        ids = list(value)
+        if len(ids) != len(set(ids)):
+            raise ValueError("送分清单中小题号重复")
+        return ids

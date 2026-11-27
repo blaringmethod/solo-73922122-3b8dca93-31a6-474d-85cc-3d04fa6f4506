@@ -63,6 +63,17 @@ def supplement(client, paper, teacher, subs):
     )
 
 
+def set_gift(client, question_ids):
+    return client.put("/gift-list", json={"question_ids": question_ids})
+
+
+def arbitrate(client, paper, teacher, qid, score):
+    return client.post(
+        f"/papers/{paper}/arbitrations",
+        json={"teacher_id": teacher, "question_id": qid, "score": score},
+    )
+
+
 def demo_paper(client, paper="P001"):
     """/docs 演示同款数据：Q1 必超阈值，Q2/Q3 提示补分。"""
     setup_config(client)
@@ -298,6 +309,192 @@ def test_forced_values_count_as_determined(client):
     # A 的 Q3 未填但被唯一确定为 20，无需补分即可出总分
     body = client.get("/papers/P4/final").json()
     assert body["total"] == 100
+
+
+# ------------------------------------------------------------ 送分清单
+
+def test_gift_list_replace_and_clear(client):
+    setup_config(client)
+    body = set_gift(client, ["Q1", "Q3"]).json()
+    assert body == {"question_ids": ["Q1", "Q3"], "count": 2}
+    assert client.get("/gift-list").json()["question_ids"] == ["Q1", "Q3"]
+    # 整份替换：只留 Q2
+    assert set_gift(client, ["Q2"]).json()["question_ids"] == ["Q2"]
+    # 空清单取消送分
+    assert set_gift(client, []).json() == {"question_ids": [], "count": 0}
+    assert client.get("/gift-list").json()["question_ids"] == []
+
+
+def test_gift_list_unknown_rejected_and_kept(client):
+    setup_config(client)
+    assert set_gift(client, ["Q1"]).status_code == 200
+    resp = set_gift(client, ["Q1", "Q9"])
+    assert resp.status_code == 422
+    assert "Q9" in resp.json()["detail"]
+    # 退回后原清单保持不变
+    assert client.get("/gift-list").json()["question_ids"] == ["Q1"]
+
+
+def test_gift_list_requires_config_and_rejects_duplicates(client):
+    assert set_gift(client, ["Q1"]).status_code == 409
+    setup_config(client)
+    assert set_gift(client, ["Q1", "Q1"]).status_code == 422
+
+
+def test_gift_scoring_marks_source_and_skips_needs(client):
+    demo_paper(client)
+    # 送分前：Q1 需裁定，Q2/Q3 提示补分，无法出总分
+    assert client.get("/papers/P001/final").status_code == 409
+    assert set_gift(client, ["Q1"]).status_code == 200
+    review = client.get("/papers/P001/review").json()
+    assert review["gift_list"] == ["Q1"]
+    by_q = {q["question_id"]: q for q in review["questions"]}
+    assert by_q["Q1"]["status"] == "gifted"
+    assert by_q["Q1"]["source"] == "gift"
+    assert by_q["Q1"]["final_score"] == 50
+    # 送分题不再出现在待办中
+    assert not any(p.startswith("Q1") for p in review["pending"])
+    # 其他题仍按实际小题分：Q2/Q3 仍需补分
+    assert by_q["Q2"]["status"] == "undetermined"
+    assert review["ready_for_final"] is False
+
+
+def test_gift_full_score_does_not_fix_other_questions(client):
+    """送分只让该题计满分，其他题的补分仍按原总分与实际小题分推算。"""
+    demo_paper(client)
+    assert set_gift(client, ["Q1"]).status_code == 200
+    # 补分仍须凑回各自初报总分，送分不改变初报总分约束
+    assert supplement(client, "P001", "teacher-A", {"Q2": 5}).status_code == 422
+    assert supplement(client, "P001", "teacher-A", {"Q2": 18, "Q3": 12}).status_code == 201
+    assert supplement(client, "P001", "teacher-B", {"Q2": 17, "Q3": 13}).status_code == 201
+    body = client.get("/papers/P001/final").json()
+    assert body["gift_list"] == ["Q1"]
+    by_q = {q["question_id"]: q for q in body["breakdown"]}
+    assert by_q["Q1"]["source"] == "gift" and by_q["Q1"]["score"] == 50
+    assert by_q["Q2"]["source"] == "average" and by_q["Q2"]["score"] == 17.5
+    assert by_q["Q3"]["score"] == 12.5
+    assert body["total"] == 80
+
+
+def test_gift_scores_even_when_both_teachers_reported_less(client):
+    """送分题直接计满分，不要求初报细分；来源可追溯。"""
+    setup_config(client)
+    assert report(client, "P5", "t1", 60, {"Q1": 40}).status_code == 201
+    assert report(client, "P5", "t2", 60, {"Q1": 30}).status_code == 201
+    assert set_gift(client, ["Q1"]).status_code == 200
+    assert supplement(client, "P5", "t1", {"Q2": 15, "Q3": 5}).status_code == 201
+    assert supplement(client, "P5", "t2", {"Q2": 20, "Q3": 10}).status_code == 201
+    body = client.get("/papers/P5/final").json()
+    by_q = {q["question_id"]: q for q in body["breakdown"]}
+    assert by_q["Q1"]["score"] == 50 and by_q["Q1"]["gift_list_member"] is True
+    assert body["total"] == 50 + 17.5 + 7.5
+
+
+def test_arbitration_rejected_while_gifted(client):
+    demo_paper(client)
+    assert set_gift(client, ["Q1"]).status_code == 200
+    resp = arbitrate(client, "P001", "teacher-C", "Q1", 35)
+    assert resp.status_code == 409
+    assert "送分" in resp.json()["detail"]
+    # 撤下送分后恢复正常：该题重新需要裁定
+    assert set_gift(client, []).status_code == 200
+    assert arbitrate(client, "P001", "teacher-C", "Q1", 35).status_code == 201
+
+
+def test_remove_gift_restores_regular_scoring_and_keeps_data(client):
+    """撤下送分后恢复常规合分：沿用送分前已收裁定与送分期间补进的细分。"""
+    demo_paper(client)
+    assert arbitrate(client, "P001", "teacher-C", "Q1", 35).status_code == 201
+    # 送分期间补进 Q2/Q3
+    assert supplement(client, "P001", "teacher-A", {"Q2": 18, "Q3": 12}).status_code == 201
+    assert supplement(client, "P001", "teacher-B", {"Q2": 17, "Q3": 13}).status_code == 201
+    assert set_gift(client, ["Q1"]).status_code == 200
+    by_q = {q["question_id"]: q for q in client.get("/papers/P001/review").json()["questions"]}
+    assert by_q["Q1"]["status"] == "gifted"
+    assert by_q["Q1"]["arbitration_on_hold"] == {"teacher_id": "teacher-C", "score": 35}
+    assert client.get("/papers/P001/final").json()["total"] == 80  # Q1 送分 50
+    # 撤下送分：Q1 回到送分前已收的裁定 35，Q2/Q3 仍用在送分期间补进的分
+    assert set_gift(client, []).status_code == 200
+    body = client.get("/papers/P001/final").json()
+    by_q = {q["question_id"]: q for q in body["breakdown"]}
+    assert by_q["Q1"]["source"] == "arbitration" and by_q["Q1"]["score"] == 35
+    assert by_q["Q2"]["score"] == 17.5 and by_q["Q3"]["score"] == 12.5
+    assert body["total"] == 65
+
+
+def test_remove_gift_requires_supplement_if_not_yet_filled(client):
+    """撤下送分后若该题本应裁定而未收裁定，则重新退回不可出分。"""
+    demo_paper(client)
+    assert set_gift(client, ["Q1"]).status_code == 200
+    assert supplement(client, "P001", "teacher-A", {"Q2": 18, "Q3": 12}).status_code == 201
+    assert supplement(client, "P001", "teacher-B", {"Q2": 17, "Q3": 13}).status_code == 201
+    assert set_gift(client, []).status_code == 200
+    resp = client.get("/papers/P001/final")
+    assert resp.status_code == 409
+    assert {"question_id": "Q1", "needs": "arbitration"} in resp.json()["detail"]["missing"]
+
+
+def test_gift_single_list_used_per_request(client):
+    """每次复核/出分只采用当时唯一一份清单，不混用历史清单。"""
+    demo_paper(client)
+    assert set_gift(client, ["Q1", "Q2"]).status_code == 200
+    assert supplement(client, "P001", "teacher-A", {"Q2": 18, "Q3": 12}).status_code == 201
+    assert supplement(client, "P001", "teacher-B", {"Q2": 17, "Q3": 13}).status_code == 201
+    body = client.get("/papers/P001/final").json()
+    assert body["gift_list"] == ["Q1", "Q2"]
+    by_q = {q["question_id"]: q for q in body["breakdown"]}
+    assert by_q["Q1"]["score"] == 50 and by_q["Q2"]["score"] == 30
+    # 整份替换为仅 Q1：Q2 立刻回到双评均分，不残留历史送分
+    assert set_gift(client, ["Q1"]).status_code == 200
+    body = client.get("/papers/P001/final").json()
+    assert body["gift_list"] == ["Q1"]
+    by_q = {q["question_id"]: q for q in body["breakdown"]}
+    assert by_q["Q2"]["source"] == "average" and by_q["Q2"]["score"] == 17.5
+    assert body["total"] == 80
+
+
+def test_gift_list_survives_restart(client, tmp_path):
+    """送分清单落库，换一个应用会话（模拟重启）后仍生效。"""
+    db_file = tmp_path / "grading.db"
+    url = f"sqlite:///{db_file}"
+
+    def make_client():
+        engine = create_engine(url, connect_args={"check_same_thread": False})
+        Session = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+        Base.metadata.create_all(bind=engine)
+
+        def override():
+            db = Session()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = override
+        return TestClient(app), engine
+
+    first, engine = make_client()
+    with first:
+        setup_config(first)
+        assert set_gift(first, ["Q1", "Q2"]).status_code == 200
+    engine.dispose()  # 关闭首个"进程"的全部连接
+
+    app.dependency_overrides.clear()
+    second, engine2 = make_client()
+    with second:
+        # 新进程读出同一份清单，且继续参与合分
+        assert second.get("/gift-list").json()["question_ids"] == ["Q1", "Q2"]
+        assert report(second, "P6", "t1", 60, {"Q1": 40}).status_code == 201
+        assert report(second, "P6", "t2", 60, {"Q1": 40}).status_code == 201
+        assert supplement(second, "P6", "t1", {"Q3": 20}).status_code == 201
+        assert supplement(second, "P6", "t2", {"Q3": 20}).status_code == 201
+        body = second.get("/papers/P6/final").json()
+        by_q = {q["question_id"]: q for q in body["breakdown"]}
+        assert by_q["Q1"]["source"] == "gift" and by_q["Q1"]["score"] == 50
+        assert by_q["Q2"]["source"] == "gift" and by_q["Q2"]["score"] == 30
+        assert body["total"] == 50 + 30 + 20
+    engine2.dispose()
+    app.dependency_overrides.clear()
 
 
 # ------------------------------------------------------------ 文档与杂项
